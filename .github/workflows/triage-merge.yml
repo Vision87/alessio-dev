@@ -1,0 +1,296 @@
+name: 'Triage: merge'
+
+# For one Dependabot pull request carrying `auto-merge`, rebase its branch,
+# validate the rebased commit on a read-only runner, re-check both heads, and
+# squash-merge only the exact commit that passed validation.
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number (default is the oldest open auto-merge PR)
+        type: string
+        required: false
+      dry_run:
+        description: Rebase and run checks, skipping approval and merge
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+
+concurrency:
+  group: triage-merge
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+env:
+  BASE_BRANCH: ${{ github.event.repository.default_branch }}
+
+jobs:
+  rebase:
+    name: Select and rebase
+    if: github.event_name != 'pull_request' || github.event.label.name == 'auto-merge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pr: ${{ steps.select.outputs.pr }}
+      head_ref: ${{ steps.select.outputs.head_ref }}
+      is_dependabot: ${{ steps.select.outputs.is_dependabot }}
+      source_head: ${{ steps.select.outputs.source_head }}
+      base: ${{ steps.rebase.outputs.base }}
+      head: ${{ steps.rebase.outputs.head }}
+      conflict: ${{ steps.rebase.outputs.conflict }}
+      fallback: ${{ steps.rebase.outputs.fallback }}
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Select the pull request
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          INPUT_PR: ${{ inputs.pr }}
+        run: |
+          pr="${EVENT_PR:-$INPUT_PR}"
+          if [ -z "$pr" ]; then
+            pr=$(gh pr list --base "$BASE_BRANCH" --label auto-merge --state open \
+              --search "sort:created-asc" --limit 1 --json number \
+              --jq '.[0].number // empty')
+          fi
+          if [ -z "$pr" ]; then
+            echo "::notice::No open pull request against $BASE_BRANCH carries the auto-merge label. Nothing to do."
+            exit 0
+          fi
+
+          view=$(gh pr view "$pr" \
+            --json state,isDraft,labels,headRefName,headRefOid,baseRefName)
+          state=$(jq -r .state <<< "$view")
+          draft=$(jq -r .isDraft <<< "$view")
+          labelled=$(jq -r 'any(.labels[].name; . == "auto-merge")' <<< "$view")
+          opted_out=$(jq -r 'any(.labels[].name; . == "no-auto-merge")' <<< "$view")
+          author=$(gh api "repos/$GH_REPO/pulls/$pr" --jq .user.login)
+          head_ref=$(jq -r .headRefName <<< "$view")
+          source_head=$(jq -r .headRefOid <<< "$view")
+          base_ref=$(jq -r .baseRefName <<< "$view")
+
+          if [ "$state" != "OPEN" ] || [ "$draft" != "false" ] ||
+             [ "$labelled" != "true" ] || [ "$opted_out" = "true" ] ||
+             [ "$base_ref" != "$BASE_BRANCH" ] ||
+             [ "$author" != "dependabot[bot]" ]; then
+            echo "::notice::Pull request #$pr skipped: state $state, draft $draft, base $base_ref, auto-merge $labelled, no-auto-merge $opted_out, author $author."
+            exit 0
+          fi
+
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "head_ref=$head_ref" >> "$GITHUB_OUTPUT"
+          echo "is_dependabot=true" >> "$GITHUB_OUTPUT"
+          echo "source_head=$source_head" >> "$GITHUB_OUTPUT"
+          echo "Processing #$pr (\`$head_ref\`) on event \`$GITHUB_EVENT_NAME\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out the default branch
+        if: steps.select.outputs.pr != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Rebase the pull request branch onto the default branch
+        id: rebase
+        if: steps.select.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ secrets.TRIAGE_TOKEN || github.token }}
+          COMMENT_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ steps.select.outputs.pr }}
+          HEAD_REF: ${{ steps.select.outputs.head_ref }}
+          IS_DEPENDABOT: ${{ steps.select.outputs.is_dependabot }}
+          SOURCE_HEAD: ${{ steps.select.outputs.source_head }}
+        run: |
+          echo "fallback=false" >> "$GITHUB_OUTPUT"
+          fetch_auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$COMMENT_TOKEN" | base64 -w0)"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=$fetch_auth" \
+            fetch origin "$HEAD_REF"
+          git switch -c "$HEAD_REF" "origin/$HEAD_REF"
+          echo "base=$(git rev-parse "origin/$BASE_BRANCH")" >> "$GITHUB_OUTPUT"
+
+          git rebase "origin/$BASE_BRANCH" || {
+            git rebase --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            echo "::error::Rebasing $HEAD_REF onto $BASE_BRANCH conflicts. Rebase it by hand and re-add the auto-merge label."
+            exit 0
+          }
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
+          rebased_head=$(git rev-parse HEAD)
+
+          if [ "$rebased_head" != "$(git rev-parse "origin/$HEAD_REF")" ]; then
+            if git -c "http.${GITHUB_SERVER_URL}/.extraheader=$auth" \
+                push --force-with-lease origin "$HEAD_REF"; then
+              echo "Rebased \`$HEAD_REF\` onto $BASE_BRANCH and force-pushed $(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$IS_DEPENDABOT" = "true" ]; then
+              marker="<!-- triage-merge:dependabot-rebase:$SOURCE_HEAD -->"
+              comments=$(GH_TOKEN="$COMMENT_TOKEN" gh api --paginate \
+                "repos/$GH_REPO/issues/$PR/comments?per_page=100" --jq '.[].body')
+              if grep -Fq -- "$marker" <<< "$comments"; then
+                echo "Dependabot rebase was already requested for source head ${SOURCE_HEAD:0:7}" >> "$GITHUB_STEP_SUMMARY"
+              else
+                GH_TOKEN="$COMMENT_TOKEN" gh pr comment "$PR" --repo "$GH_REPO" \
+                  --body "$(printf '%s\n\n%s' '@dependabot rebase' "$marker")"
+                echo "Requested Dependabot rebase for source head ${SOURCE_HEAD:0:7}" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              echo "fallback=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::The rebased Dependabot branch could not be pushed; Dependabot was asked to rebase it."
+              exit 0
+            else
+              echo "::error::Could not push rebased human pull request branch \`$HEAD_REF\`."
+              exit 1
+            fi
+          else
+            echo "Branch \`$HEAD_REF\` is already based on the current $BASE_BRANCH" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "head=$rebased_head" >> "$GITHUB_OUTPUT"
+
+  check:
+    name: Lint, test and build
+    needs: rebase
+    if: needs.rebase.outputs.head != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      failed_step: ${{ steps.outcome.outputs.failed_step }}
+    steps:
+      - name: Check out the rebased commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.rebase.outputs.head }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        id: install
+        run: npm ci
+
+      - name: Lint
+        id: lint
+        run: npm run lint
+
+      - name: Test
+        id: test
+        run: npm test
+
+      - name: Build
+        id: build
+        run: npm run build
+
+      - name: Record which step failed
+        id: outcome
+        if: always()
+        env:
+          FAILED_STEP: ${{ steps.install.outcome == 'failure' && 'npm ci' || steps.lint.outcome == 'failure' && 'npm run lint' || steps.test.outcome == 'failure' && 'npm test' || steps.build.outcome == 'failure' && 'npm run build' || '' }}
+        run: echo "failed_step=$FAILED_STEP" >> "$GITHUB_OUTPUT"
+
+  merge:
+    name: Re-check and merge
+    needs: [rebase, check]
+    if: needs.rebase.outputs.head != '' && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ needs.rebase.outputs.pr }}
+    steps:
+      - name: Re-check the pull request and the default branch
+        id: recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.rebase.outputs.base }}
+          HEAD_SHA: ${{ needs.rebase.outputs.head }}
+        run: |
+          echo "merge=false" >> "$GITHUB_OUTPUT"
+          view=$(gh pr view "$PR" --json state,labels,headRefOid)
+          state=$(jq -r .state <<< "$view")
+          labelled=$(jq -r 'any(.labels[].name; . == "auto-merge")' <<< "$view")
+          opted_out=$(jq -r 'any(.labels[].name; . == "no-auto-merge")' <<< "$view")
+          head_now=$(jq -r .headRefOid <<< "$view")
+
+          if [ "$state" != "OPEN" ] || [ "$labelled" != "true" ] ||
+             [ "$opted_out" = "true" ]; then
+            echo "::notice::Pull request #$PR is no longer open and labelled auto-merge. Not merging."
+            exit 0
+          fi
+          if [ "$head_now" != "$HEAD_SHA" ]; then
+            echo "::notice::#$PR received new commits while checks ran. Not merging; a new run will check it again."
+            gh workflow run triage-merge.yml --ref "$BASE_BRANCH" -f pr="$PR"
+            exit 0
+          fi
+
+          current=$(gh api "repos/$GH_REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha)
+          if [ "$current" != "$BASE" ]; then
+            echo "::notice::$BASE_BRANCH moved while checks ran. Not merging #$PR; a new run will check it again."
+            gh workflow run triage-merge.yml --ref "$BASE_BRANCH" -f pr="$PR"
+            exit 0
+          fi
+          echo "merge=true" >> "$GITHUB_OUTPUT"
+
+      - name: Approve the pull request
+        if: steps.recheck.outputs.merge == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr review "$PR" --approve \
+            --body "Approved by triage merge: rebase, lint, test and build passed."
+
+      - name: Squash-merge the pull request
+        if: steps.recheck.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.rebase.outputs.head }}
+        run: |
+          gh pr merge "$PR" --squash --delete-branch \
+            --match-head-commit "$HEAD_SHA" --repo "$GH_REPO"
+
+      - name: Start the next triage run
+        if: steps.recheck.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run triage-merge.yml --repo "$GH_REPO" --ref "$BASE_BRANCH"
+
+  report:
+    name: Remove label and report failure
+    needs: [rebase, check, merge]
+    if: always() && needs.rebase.outputs.pr != '' &&
+      needs.rebase.outputs.fallback != 'true' &&
+      (needs.rebase.outputs.conflict == 'true' || contains(needs.*.result, 'failure'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ needs.rebase.outputs.pr }}
+      FAILED_STEP: ${{ needs.rebase.outputs.conflict == 'true' && format('the rebase onto {0}', github.event.repository.default_branch) || needs.rebase.result == 'failure' && 'a setup step of the rebase' || needs.check.result == 'failure' && (needs.check.outputs.failed_step || 'a setup step of the checks') || needs.merge.result == 'failure' && 'the squash merge' || 'a setup step' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Remove the label and comment
+        run: |
+          gh pr edit "$PR" --remove-label auto-merge
+          gh pr comment "$PR" \
+            --body "**Triage: merge** failed at ${FAILED_STEP} and removed the \`auto-merge\` label. See the run: ${RUN_URL}. Fix the branch and re-add the label to try again."
+          echo "::error::Triage failed at ${FAILED_STEP} for #$PR."
+          exit 1

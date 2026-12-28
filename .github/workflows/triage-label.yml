@@ -1,0 +1,114 @@
+name: 'Triage: label'
+
+# Classifies Dependabot pull requests and starts the guarded merge workflow for
+# candidates. Human-authored pull requests are intentionally out of scope.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  classify:
+    name: Classify Dependabot update
+    if: github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      IS_DEPENDABOT: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
+    steps:
+      - name: Ensure the triage labels exist
+        continue-on-error: true
+        run: |
+          gh label create auto-merge \
+            --description "Triage: rebase, check and squash-merge when green" \
+            --color 0E8A16 --force
+          gh label create no-auto-merge \
+            --description "Triage: never add auto-merge to this pull request" \
+            --color B60205 --force
+
+      - name: Read the opt-out label
+        id: opt-out
+        run: |
+          opted_out=$(gh pr view "$PR" --json labels \
+            --jq 'any(.labels[].name; . == "no-auto-merge")')
+          echo "opted_out=$opted_out" >> "$GITHUB_OUTPUT"
+          if [ "$opted_out" = "true" ]; then
+            echo "#$PR carries \`no-auto-merge\`: left alone" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Read Dependabot metadata
+        id: dependabot
+        if: steps.opt-out.outputs.opted_out != 'true' && env.IS_DEPENDABOT == 'true'
+        continue-on-error: true
+        uses: dependabot/fetch-metadata@v3
+        with:
+          skip-commit-verification: true
+
+      - name: Classify Dependabot update
+        id: dependabot-rule
+        if: steps.opt-out.outputs.opted_out != 'true' && env.IS_DEPENDABOT == 'true'
+        env:
+          UPDATE_TYPE: ${{ steps.dependabot.outputs.update-type }}
+        shell: bash
+        run: |
+          total=$(gh api "repos/$GH_REPO/pulls/$PR" --jq .commits)
+          authors=$(gh api "repos/$GH_REPO/pulls/$PR/commits" --paginate \
+            --jq '.[].author.login // "unknown"')
+          dependabot_only=$(jq -Rn --argjson total "$total" '
+            [inputs] as $a |
+            ($a | length) > 0 and ($a | length) == $total and
+            all($a[]; . == "dependabot[bot]")
+          ' <<< "$authors")
+
+          view=$(gh pr view "$PR" --json isDraft,changedFiles,files,labels)
+          manifests_only=$(jq -r '
+            (.files | length) > 0 and (.files | length) == .changedFiles and
+            all(.files[].path;
+              test("(^|/)package\\.json$|(^|/)package-lock\\.json$|(^|/)npm-shrinkwrap\\.json$|^\\.github/workflows/[^/]+\\.ya?ml$")
+            )
+          ' <<< "$view")
+          github_actions_label=$(jq -r '
+            any(.labels[].name; . == "github_actions")
+          ' <<< "$view")
+          npm_manifest=$(jq -r '
+            any(.files[].path;
+              test("(^|/)package\\.json$|(^|/)package-lock\\.json$|(^|/)npm-shrinkwrap\\.json$")
+            )
+          ' <<< "$view")
+          is_draft=$(jq -r .isDraft <<< "$view")
+
+          candidate=false
+          if [ "$is_draft" = "false" ] &&
+             [ "$dependabot_only" = "true" ] &&
+             [ "$manifests_only" = "true" ]; then
+            case "$UPDATE_TYPE" in
+              version-update:semver-patch|version-update:semver-minor)
+                candidate=true
+                ;;
+              version-update:semver-major)
+                if [ "$github_actions_label" = "true" ] ||
+                   [ "$npm_manifest" = "true" ]; then
+                  candidate=true
+                fi
+                ;;
+            esac
+          fi
+
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          echo "Draft: $is_draft, update type: \`${UPDATE_TYPE:-unknown}\`, commits all by Dependabot: $dependabot_only, files supported and complete: $manifests_only, candidate: $candidate" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Label and start the merge workflow
+        if: steps.dependabot-rule.outputs.candidate == 'true'
+        run: |
+          gh pr edit "$PR" --add-label auto-merge
+          gh workflow run triage-merge.yml -f pr="$PR"
+          echo "Labelled #$PR \`auto-merge\` and started triage-merge.yml" >> "$GITHUB_STEP_SUMMARY"
