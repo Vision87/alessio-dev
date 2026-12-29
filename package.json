@@ -7,8 +7,11 @@
     "build": "node scripts/generate-og.mjs && tsc --noEmit && next build",
     "generate-og": "node scripts/generate-og.mjs",
     "start": "next start",
+    "start:static": "serve out -l 3000",
     "lint": "oxlint --type-aware --type-check --react-plugin --jsx-a11y-plugin --nextjs-plugin --jest-plugin .",
     "test": "jest",
+    "test:e2e": "npm run build && playwright test",
+    "test:e2e:update": "npm run build && playwright test --update-snapshots",
     "test:watch": "jest --watch"
   },
   "dependencies": {
@@ -22,6 +25,7 @@
     "xstate": "^5.33.5"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
@@ -34,6 +38,8 @@
     "jest-environment-jsdom": "^30.5.2",
     "oxlint": "^1.100.0",
     "oxlint-tsgolint": "^7.1.2000",
+    "serve": "^14.2.5",
+    "serve": "^14.2.8",
     "sharp": "^0.35.6",
     "tailwindcss": "^4",
     "typescript": "7.1.2"
