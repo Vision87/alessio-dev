@@ -13,16 +13,16 @@ interface Toast {
 let _toastSeq = 0
 
 export default function Passport() {
-  const [unlocked, setUnlocked] = useState<string[]>([])
+  const [unlocked, setUnlocked] = useState<string[]>(() => getUnlocked())
   const [panelOpen, setPanelOpen] = useState(false)
   const [toasts, setToasts] = useState<Toast[]>([])
   const timersRef = useRef<ReturnType<typeof setTimeout>[]>([])
 
   // Load persisted state on mount and claim the first-visit achievement
   useEffect(() => {
-    setUnlocked(getUnlocked())
     fireAchievement('first_visit')
-    return () => timersRef.current.forEach(clearTimeout)
+    const timers = timersRef.current
+    return () => timers.forEach(clearTimeout)
   }, [])
 
   // Central achievement event listener

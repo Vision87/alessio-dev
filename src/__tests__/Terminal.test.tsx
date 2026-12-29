@@ -5,7 +5,7 @@ import Terminal from '@/components/Terminal'
 
 // framer-motion has no animation support in jsdom — replace with simple wrappers
 jest.mock('framer-motion', () => {
-  const { createElement, Fragment } = require('react') as typeof import('react')
+  const { createElement, Fragment } = jest.requireActual('react') as typeof import('react')
   return {
     motion: {
       div: ({ children, ...props }: React.ComponentProps<'div'>) =>
