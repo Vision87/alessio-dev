@@ -6,7 +6,7 @@ import { renderWithIntl } from './utils'
 
 // framer-motion: no animation support in jsdom
 jest.mock('framer-motion', () => {
-  const { createElement, Fragment } = require('react') as typeof import('react')
+  const { createElement, Fragment } = jest.requireActual('react') as typeof import('react')
   return {
     motion: {
       div: ({ children, ...props }: React.ComponentProps<'div'>) =>

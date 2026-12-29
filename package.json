@@ -2,6 +2,14 @@
   "name": "alessio-dev",
   "version": "0.1.0",
   "private": true,
+  "overrides": {
+    "glob@13.0.7": "14.0.6",
+    "minimatch@10.2.5": "11.0.8",
+    "minimatch@10.2.6": "11.0.8",
+    "test-exclude": {
+      "minimatch": "11.0.8"
+    }
+  },
   "scripts": {
     "dev": "next dev",
     "build": "node scripts/generate-og.mjs && tsc --noEmit && next build",
