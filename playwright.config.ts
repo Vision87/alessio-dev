@@ -40,7 +40,8 @@ export default defineConfig({
       threshold: 0.2,
     },
   },
-  snapshotPathTemplate: '{testDir}/portfolio.spec.ts-snapshots/{arg}-{projectName}{ext}',
+  snapshotPathTemplate:
+    '{testDir}/portfolio.spec.ts-snapshots/{platform}/{arg}-{projectName}{ext}',
   projects: [
     {
       name: 'desktop',
