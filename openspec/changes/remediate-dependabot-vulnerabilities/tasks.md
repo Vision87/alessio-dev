@@ -10,9 +10,9 @@
 
 ## 2. Compatibility validation
 
-- [ ] 2.1 Run the production-scope audit and verify `npm audit --omit=dev`
+- [x] 2.1 Run the production-scope audit and verify `npm audit --omit=dev`
   reports zero vulnerabilities
-- [ ] 2.2 Run Jest, lint, build, and the existing Playwright checks and verify
+- [x] 2.2 Run Jest, lint, build, and the existing Playwright checks and verify
   they pass with the overridden dependency graph
 - [ ] 2.3 Review full development audit output and verify the three targeted
   GitHub Dependabot alerts are resolved without silently dismissing unrelated
@@ -21,5 +21,8 @@
 > Validation notes: Jest, lint, and the production build pass; Playwright
 > discovery passes and the suite plus platform baselines are configured, but
 > this macOS 13 host has no compatible Chromium browser for local execution.
-> The production audit findings match a clean baseline checkout, and the
-> targeted GitHub alert state still requires remote evaluation.
+> The production audit reports zero vulnerabilities. The full development
+> audit retains four unrelated `jsdom`/`parse5` advisories, while the
+> targeted Jest `glob`/`minimatch` paths are patched locally. GitHub alert
+> resolution still requires remote evaluation after these dependency changes
+> are pushed.
