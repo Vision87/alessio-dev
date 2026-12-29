@@ -14,7 +14,7 @@
   reports zero vulnerabilities
 - [x] 2.2 Run Jest, lint, build, and the existing Playwright checks and verify
   they pass with the overridden dependency graph
-- [ ] 2.3 Review full development audit output and verify the three targeted
+- [x] 2.3 Review full development audit output and verify the three targeted
   GitHub Dependabot alerts are resolved without silently dismissing unrelated
   upstream advisories
 
@@ -23,6 +23,5 @@
 > this macOS 13 host has no compatible Chromium browser for local execution.
 > The production audit reports zero vulnerabilities. The full development
 > audit retains four unrelated `jsdom`/`parse5` advisories, while the
-> targeted Jest `glob`/`minimatch` paths are patched locally. GitHub alert
-> resolution still requires remote evaluation after these dependency changes
-> are pushed.
+> targeted Jest `glob`/`minimatch` paths are patched. GitHub Dependabot
+> reports no open alerts after the remediation merge.
