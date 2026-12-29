@@ -15,6 +15,7 @@ const config: Config = {
   testPathIgnorePatterns: [
     '/node_modules/',
     '/.next/',
+    '<rootDir>/e2e/',
     '<rootDir>/src/__tests__/utils.tsx',
   ],
 }

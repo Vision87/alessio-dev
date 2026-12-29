@@ -1,0 +1,80 @@
+name: Preview E2E
+
+on:
+  deployment_status:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: preview-e2e-${{ github.event.deployment.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Playwright preview validation
+    if: >
+      github.event.deployment_status.state == 'success' &&
+      startsWith(github.event.deployment.environment, 'Preview') &&
+      github.event.deployment_status.environment_url != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BASE_URL: ${{ github.event.deployment_status.environment_url }}
+      DEPLOYMENT_SHA: ${{ github.event.deployment.sha }}
+      DEPLOYMENT_REF: ${{ github.event.deployment.ref }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out deployed commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.DEPLOYMENT_SHA }}
+          persist-credentials: false
+
+      - name: Confirm deployment belongs to an open pull request
+        run: |
+          prs=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json number,headRefName,headRefOid)
+          matches=$(jq --arg sha "$DEPLOYMENT_SHA" \
+            '[.[] | select(.headRefOid == $sha)] | length' <<< "$prs")
+          if [ "$matches" -ne 1 ]; then
+            echo "::error::Preview deployment $DEPLOYMENT_SHA does not map to exactly one open pull request."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Check Preview protection secret
+        env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          if [ -z "$VERCEL_AUTOMATION_BYPASS_SECRET" ]; then
+            echo "::error::VERCEL_AUTOMATION_BYPASS_SECRET is not configured."
+            exit 1
+          fi
+
+      - name: Run Playwright
+        env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: npx playwright test
+
+      - name: Upload Playwright artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: playwright-preview-${{ github.run_id }}
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
