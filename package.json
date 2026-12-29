@@ -4,10 +4,10 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "node scripts/generate-og.mjs && next build",
+    "build": "node scripts/generate-og.mjs && tsc --noEmit && next build",
     "generate-og": "node scripts/generate-og.mjs",
     "start": "next start",
-    "lint": "eslint .",
+    "lint": "oxlint --type-aware --type-check --react-plugin --jsx-a11y-plugin --nextjs-plugin --jest-plugin .",
     "test": "jest",
     "test:watch": "jest --watch"
   },
@@ -29,12 +29,13 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "eslint": "^9",
-    "eslint-config-next": "16.2.4",
+    "@typescript/native-preview": "^7.0.0-dev.20260707.2",
     "jest": "^30.3.0",
     "jest-environment-jsdom": "^30.3.0",
+    "oxlint": "^1.100.0",
+    "oxlint-tsgolint": "^7.1.2000",
     "sharp": "^0.34.5",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "typescript": "7.1.2"
   }
 }
