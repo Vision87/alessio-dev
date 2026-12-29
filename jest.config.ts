@@ -8,6 +8,7 @@ const config: Config = {
   setupFilesAfterEnv: ['<rootDir>/jest.setup.ts'],
   // next-intl ships only ESM — redirect to a lightweight CJS mock instead
   moduleNameMapper: {
+    '^@/(.*)$': '<rootDir>/src/$1',
     '^next-intl$': '<rootDir>/__mocks__/next-intl.tsx',
   },
   // Exclude test helpers (not test suites) from Jest's file discovery
