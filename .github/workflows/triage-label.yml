@@ -95,8 +95,8 @@ jobs:
                 candidate=true
                 ;;
               version-update:semver-major)
-                if [ "$github_actions_label" = "true" ] ||
-                   [ "$npm_manifest" = "true" ]; then
+                if [ "$github_actions_label" = "true" ] &&
+                   [ "$npm_manifest" != "true" ]; then
                   candidate=true
                 fi
                 ;;

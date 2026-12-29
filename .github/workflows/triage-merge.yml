@@ -101,6 +101,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Setup Node.js
+        if: steps.select.outputs.pr != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
       - name: Rebase the pull request branch onto the default branch
         id: rebase
         if: steps.select.outputs.pr != ''
@@ -130,12 +137,28 @@ jobs:
             exit 0
           }
           echo "conflict=false" >> "$GITHUB_OUTPUT"
-          rebased_head=$(git rev-parse HEAD)
 
-          if [ "$rebased_head" != "$(git rev-parse "origin/$HEAD_REF")" ]; then
+          if [ -f package-lock.json ]; then
+            npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+            changed_files=$(git diff --name-only)
+            if [ -n "$changed_files" ] &&
+               [ "$changed_files" != "package-lock.json" ]; then
+              echo "::error::Lockfile normalization changed unexpected files: $changed_files"
+              exit 1
+            fi
+            if [ "$changed_files" = "package-lock.json" ]; then
+              git add package-lock.json
+              git commit -m "chore: normalize npm lockfile for triage"
+              echo "Normalized package-lock.json before validation" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          local_head=$(git rev-parse HEAD)
+          remote_head=$(git rev-parse "origin/$HEAD_REF")
+          if [ "$local_head" != "$remote_head" ]; then
             if git -c "http.${GITHUB_SERVER_URL}/.extraheader=$auth" \
                 push --force-with-lease origin "$HEAD_REF"; then
-              echo "Rebased \`$HEAD_REF\` onto $BASE_BRANCH and force-pushed $(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
+              echo "Published rebased candidate \`$HEAD_REF\` at $(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
             elif [ "$IS_DEPENDABOT" = "true" ]; then
               marker="<!-- triage-merge:dependabot-rebase:$SOURCE_HEAD -->"
               comments=$(GH_TOKEN="$COMMENT_TOKEN" gh api --paginate \
@@ -157,7 +180,7 @@ jobs:
           else
             echo "Branch \`$HEAD_REF\` is already based on the current $BASE_BRANCH" >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "head=$rebased_head" >> "$GITHUB_OUTPUT"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   check:
     name: Lint, test and build
@@ -208,7 +231,9 @@ jobs:
   merge:
     name: Re-check and merge
     needs: [rebase, check]
-    if: needs.rebase.outputs.head != '' && inputs.dry_run != true
+    if: needs.rebase.outputs.head != '' &&
+      needs.check.result == 'success' &&
+      inputs.dry_run != true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -223,6 +248,7 @@ jobs:
           HEAD_SHA: ${{ needs.rebase.outputs.head }}
         run: |
           echo "merge=false" >> "$GITHUB_OUTPUT"
+          echo "retry=false" >> "$GITHUB_OUTPUT"
           view=$(gh pr view "$PR" --json state,labels,headRefOid)
           state=$(jq -r .state <<< "$view")
           labelled=$(jq -r 'any(.labels[].name; . == "auto-merge")' <<< "$view")
@@ -232,18 +258,19 @@ jobs:
           if [ "$state" != "OPEN" ] || [ "$labelled" != "true" ] ||
              [ "$opted_out" = "true" ]; then
             echo "::notice::Pull request #$PR is no longer open and labelled auto-merge. Not merging."
+            echo "retry=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$head_now" != "$HEAD_SHA" ]; then
             echo "::notice::#$PR received new commits while checks ran. Not merging; a new run will check it again."
-            gh workflow run triage-merge.yml --ref "$BASE_BRANCH" -f pr="$PR"
+            echo "retry=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           current=$(gh api "repos/$GH_REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha)
           if [ "$current" != "$BASE" ]; then
             echo "::notice::$BASE_BRANCH moved while checks ran. Not merging #$PR; a new run will check it again."
-            gh workflow run triage-merge.yml --ref "$BASE_BRANCH" -f pr="$PR"
+            echo "retry=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "merge=true" >> "$GITHUB_OUTPUT"
@@ -267,7 +294,8 @@ jobs:
             --match-head-commit "$HEAD_SHA" --repo "$GH_REPO"
 
       - name: Start the next triage run
-        if: steps.recheck.outputs.merge == 'true'
+        if: steps.recheck.outputs.merge == 'true' ||
+          steps.recheck.outputs.retry == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run triage-merge.yml --repo "$GH_REPO" --ref "$BASE_BRANCH"
@@ -293,4 +321,8 @@ jobs:
           gh pr comment "$PR" \
             --body "**Triage: merge** failed at ${FAILED_STEP} and removed the \`auto-merge\` label. See the run: ${RUN_URL}. Fix the branch and re-add the label to try again."
           echo "::error::Triage failed at ${FAILED_STEP} for #$PR."
-          exit 1
+
+      - name: Start the next triage run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run triage-merge.yml --repo "$GH_REPO" --ref "$BASE_BRANCH"
