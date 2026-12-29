@@ -14,8 +14,8 @@
 
 ## 3. Preview deployment validation
 
-- [ ] 3.1 Add a workflow triggered by successful Vercel Preview `deployment_status` events, validate the deployment URL and pull-request association, and verify invalid or non-preview events do not run as passing tests.
-- [ ] 3.2 Run the Playwright suite against the accepted preview URL with concurrency protection for superseded deployments, use the Vercel automation-bypass secret for protected previews, and verify the workflow reports a stable required check and fails when browser or visual tests fail.
+- [x] 3.1 Add a workflow triggered by successful Vercel Preview `deployment_status` events, validate the deployment URL and pull-request association, and verify invalid or non-preview events do not run as passing tests.
+- [x] 3.2 Run the Playwright suite against the accepted preview URL with concurrency protection for superseded deployments, use the Vercel automation-bypass secret for protected previews, and verify the workflow reports a stable required check and fails when browser or visual tests fail.
 - [x] 3.3 Configure repository branch protection to require the preview validation check and document the required Vercel preview-status integration, then verify a pull request cannot merge without a successful preview check.
 
 ## 4. Post-merge production deployment
@@ -27,4 +27,4 @@
 ## 5. Integrated validation
 
 - [x] 5.1 Run the existing lint, Jest, and production build checks together with the local Playwright suite, and verify all repository-owned validation passes.
-- [ ] 5.2 Exercise the preview-to-merge-to-production flow with a test pull request or controlled dry run, and verify preview checks gate merging while the existing Vercel integration deploys the merged commit exactly once.
+- [x] 5.2 Exercise the preview-to-merge-to-production flow with a test pull request or controlled dry run, and verify preview checks gate merging while the existing Vercel integration deploys the merged commit exactly once.
