@@ -2,6 +2,7 @@ const { execFileSync } = require('node:child_process')
 const { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
+const classification = require('./triage-classification.cjs')
 
 const shaPattern = /^[0-9a-f]{40}$/
 const supportedPath = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json)$|^\.github\/workflows\/[^/]+\.ya?ml$/
@@ -16,7 +17,7 @@ function ghJson(args) {
   }))
 }
 
-function readProof(repository, artifactId) {
+function readProof(repository, artifactId, kind = 'provenance') {
   const zip = execFileSync('gh', ['api', `repos/${repository}/actions/artifacts/${artifactId}/zip`], {
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 1024 * 1024,
@@ -25,7 +26,9 @@ function readProof(repository, artifactId) {
   const file = join(dir, 'artifact.zip')
   try {
     writeFileSync(file, zip)
-    return JSON.parse(execFileSync('unzip', ['-p', file, 'triage-provenance.json'], {
+    const proofFile = kind === 'eligible' ? 'triage-classification.json'
+      : kind === 'failure' ? 'triage-failure.json' : 'triage-provenance.json'
+    return JSON.parse(execFileSync('unzip', ['-p', file, proofFile], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 256 * 1024,
@@ -41,7 +44,7 @@ function discoverEligibility({ repository, pr, base, head, mode, currentRun }, a
     if (
       !/^[\w.-]+\/[\w.-]+$/.test(repository || '') ||
       !/^[1-9]\d*$/.test(String(pr)) || !shaPattern.test(head || '') ||
-      !['authorship', 'merge'].includes(mode)
+      !['authorship', 'merge', 'failure'].includes(mode)
     ) {
       return waiting('Invalid candidate identification')
     }
@@ -70,6 +73,16 @@ function discoverEligibility({ repository, pr, base, head, mode, currentRun }, a
     const labels = pull.labels.map((label) => label.name)
     if (labels.includes('no-auto-merge') || (mode === 'merge' && !labels.includes('auto-merge'))) {
       return ineligible('Pull request labels no longer permit triage')
+    }
+    let history
+    if (mode === 'merge' || mode === 'failure') {
+      history = pages(`${root}/issues/${pr}/events?per_page=100`)
+      const decision = classification.labelDecision(pull, head, history)
+      if (decision === 'waiting') return waiting('Pull request label history is incomplete')
+      if (decision === 'ineligible') return ineligible('Pull request label history prevents triage')
+      if (mode === 'failure' && decision !== 'needs-fresh-evidence') {
+        return ineligible('No failed label removal requires recovery')
+      }
     }
     const commitPages = pages(`${root}/pulls/${pr}/commits?per_page=100`)
     const filePages = pages(`${root}/pulls/${pr}/files?per_page=100`)
@@ -129,6 +142,48 @@ function discoverEligibility({ repository, pr, base, head, mode, currentRun }, a
       })
     }
 
+    if (mode === 'failure') {
+      const removalId = classification.latestRemovalId(history)
+      const artifactPages = pages(`${root}/actions/artifacts?per_page=100`)
+      const artifacts = artifactPages.flatMap((page) => {
+        if (!Array.isArray(page.artifacts)) throw new Error('Artifact listing is incomplete')
+        return page.artifacts
+      }).sort((a, b) => Date.parse(b.created_at || '') - Date.parse(a.created_at || ''))
+      const workflowPath = '.github/workflows/triage-merge.yml'
+      const workflow = get(`${root}/actions/workflows/triage-merge.yml`)
+      for (const artifact of artifacts) {
+        const runId = artifact.workflow_run?.id
+        if (
+          artifact.name !== `triage-failure-${pr}-${runId}` ||
+          artifact.expired !== false || !Number.isSafeInteger(artifact.id) ||
+          artifact.workflow_run?.repository_id !== repositoryId ||
+          !Number.isSafeInteger(runId) || !Number.isFinite(Date.parse(artifact.created_at || ''))
+        ) continue
+        const run = get(`${root}/actions/runs/${runId}`)
+        if (
+          run.id !== runId || run.repository?.id !== repositoryId ||
+          run.workflow_id !== workflow.id || run.path?.split('@')[0] !== workflowPath ||
+          run.head_sha !== artifact.workflow_run.head_sha || run.status !== 'completed' ||
+          run.event !== 'workflow_dispatch' || run.head_branch !== base ||
+          !revisionTrusted(run.head_sha, [workflowPath, 'scripts/triage-eligibility.cjs', 'scripts/triage-classification.cjs'])
+        ) continue
+        let proof
+        try {
+          proof = loadProof(repository, artifact.id, 'failure')
+        } catch {
+          continue
+        }
+        if (
+          proof?.repository === repository && proof.pr === Number(pr) &&
+          proof.run === runId && proof.base === run.head_sha &&
+          shaPattern.test(proof.head || '') && proof.removalId === removalId
+        ) {
+          return { state: 'eligible', head: proof.head, removalId, createdAt: artifact.created_at }
+        }
+      }
+      return waiting('No trusted failed-head evidence for the last removal')
+    }
+
     const trustedArtifact = (kind, proofHead) => {
       const name = `triage-${kind}-${pr}-${proofHead}`
       const artifactPages = pages(`${root}/actions/artifacts?per_page=100&name=${encodeURIComponent(name)}`)
@@ -157,18 +212,36 @@ function discoverEligibility({ repository, pr, base, head, mode, currentRun }, a
         let revision
         let paths
         if (kind === 'eligible') {
-          const prefix = `triage-classification/${pr}/${proofHead}/`
-          if (run.event !== 'pull_request_target' || !run.display_title?.startsWith(prefix)) continue
-          revision = run.display_title.slice(prefix.length)
-          paths = [workflowPath, 'scripts/triage-eligibility.cjs']
+          if (!['workflow_run', 'push', 'schedule', 'workflow_dispatch'].includes(run.event) ||
+              run.head_branch !== base) continue
+          revision = run.head_sha
+          paths = [workflowPath, '.github/workflows/triage-merge.yml', 'scripts/triage-eligibility.cjs', 'scripts/triage-classification.cjs']
         } else {
           if (run.event !== 'workflow_dispatch' || run.head_branch !== base) continue
           revision = run.head_sha
-          paths = [workflowPath, 'scripts/triage-eligibility.cjs']
+          paths = [workflowPath, 'scripts/triage-eligibility.cjs', 'scripts/triage-classification.cjs']
         }
         if (!revisionTrusted(revision, paths)) continue
-        if (kind === 'provenance') {
-          const proof = loadProof(repository, artifact.id)
+        let proof
+        try {
+          proof = loadProof(repository, artifact.id, kind)
+        } catch {
+          continue
+        }
+        if (!Object.hasOwn(proof || {}, 'removalId') ||
+            !(proof.removalId === null || Number.isSafeInteger(proof.removalId))) continue
+        if (kind === 'eligible') {
+          const sources = commits
+            .filter((commit) => commit.author?.login === 'dependabot[bot]')
+            .map((commit) => commit.sha)
+          if (
+            proof?.repository !== repository || proof.pr !== Number(pr) ||
+            proof.head !== proofHead || proof.base !== revision ||
+            !Array.isArray(proof.source) || !sources.length ||
+            JSON.stringify(proof.source) !== JSON.stringify(sources) ||
+            !Array.isArray(proof.updates) || !proof.updates.length
+          ) continue
+        } else {
           if (
             proof?.repository !== repository || proof.pr !== Number(pr) ||
             proof.head !== proofHead || proof.base !== revision ||
@@ -179,7 +252,7 @@ function discoverEligibility({ repository, pr, base, head, mode, currentRun }, a
             index <= proofIndex && proof.normalizations.some((entry) =>
               entry.sha === commit.sha && entry.parent === normalizationParents.get(commit.sha)))) continue
         }
-        return true
+        return proof
       }
       return false
     }
@@ -195,8 +268,15 @@ function discoverEligibility({ repository, pr, base, head, mode, currentRun }, a
       return waiting('No trusted provenance covers the normalization commits')
     }
 
-    if (trustedArtifact('eligible', head) || trustedArtifact('provenance', head)) {
-      return { state: 'eligible', reason: 'Current candidate eligibility verified' }
+    const proof = trustedArtifact('eligible', head) || trustedArtifact('provenance', head)
+    if (proof) {
+      const decision = classification.labelDecision(pull, head, history, { attestedRemovalId: proof.removalId })
+      if (decision === 'waiting') return waiting('Pull request label history is incomplete')
+      if (decision !== 'already-labelled') return ineligible('Pull request label history prevents triage')
+      return {
+        state: 'eligible', reason: 'Current candidate eligibility verified',
+        removalId: classification.latestRemovalId(history),
+      }
     }
     return waiting('No trusted classification or normalization evidence for the current head')
   } catch {

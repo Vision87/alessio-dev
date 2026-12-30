@@ -1,36 +1,100 @@
 name: 'Triage: label'
 
-run-name: triage-classification/${{ github.event.pull_request.number }}/${{ github.event.pull_request.head.sha }}/${{ github.sha }}
-
-# Classifies Dependabot pull requests and starts the guarded merge workflow for
-# candidates. Human-authored pull requests are intentionally out of scope.
-
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Target pull request (optional)
+        type: string
+        required: false
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
-  actions: write
 
 jobs:
-  classify:
-    name: Classify Dependabot update
-    if: github.event.pull_request.base.ref == github.event.repository.default_branch
+  select:
+    name: Select dependency updates
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      candidates: ${{ steps.select.outputs.candidates }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      PR: ${{ github.event.pull_request.number }}
-      IS_DEPENDABOT: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
-      SOURCE_HEAD: ${{ github.event.pull_request.head.sha }}
       BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      EVENT: ${{ github.event_name }}
+      TARGET: ${{ inputs.pr }}
     steps:
-      - name: Ensure the triage labels exist
-        continue-on-error: true
+      - name: Check out trusted selection code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Select a bounded batch
+        id: select
+        run: |
+          source_sha=""
+          if [ "$EVENT" = "workflow_run" ]; then
+            if [ "$(jq -r '.workflow_run.event' "$GITHUB_EVENT_PATH")" != "pull_request" ]; then
+              echo 'candidates=[]' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            source_sha=$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")
+            if ! [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo 'candidates=[]' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if [ -n "$TARGET" ] && ! [[ "$TARGET" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid pull request number."
+            exit 1
+          fi
+          pages=$(gh api --method GET "repos/$GH_REPO/pulls" \
+            -f state=open -f "base=$BASE_BRANCH" -F per_page=100 --paginate --slurp)
+          candidates=$(SOURCE_SHA="$source_sha" node scripts/triage-classification.cjs select <<< "$pages")
+          echo "candidates=$candidates" >> "$GITHUB_OUTPUT"
+
+  classify:
+    name: Classify #${{ matrix.candidate.pr }}
+    needs: select
+    if: needs.select.outputs.candidates != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: ${{ fromJSON(needs.select.outputs.candidates) }}
+    concurrency:
+      group: triage-classification-${{ matrix.candidate.pr }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      PR: ${{ matrix.candidate.pr }}
+      HEAD_SHA: ${{ matrix.candidate.head }}
+    steps:
+      - name: Check out trusted classification code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Ensure triage labels exist
         run: |
           gh label create auto-merge \
             --description "Triage: rebase, check and squash-merge when green" \
@@ -39,116 +103,71 @@ jobs:
             --description "Triage: never add auto-merge to this pull request" \
             --color B60205 --force
 
-      - name: Read the opt-out label
-        id: opt-out
+      - name: Verify the candidate
+        id: eligibility
         run: |
-          opted_out=$(gh pr view "$PR" --json labels \
-            --jq 'any(.labels[].name; . == "no-auto-merge")')
-          echo "opted_out=$opted_out" >> "$GITHUB_OUTPUT"
-          if [ "$opted_out" = "true" ]; then
-            echo "#$PR carries \`no-auto-merge\`: left alone" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Read Dependabot metadata
-        id: dependabot
-        if: steps.opt-out.outputs.opted_out != 'true' && env.IS_DEPENDABOT == 'true'
-        continue-on-error: true
-        uses: dependabot/fetch-metadata@v3
-        with:
-          skip-commit-verification: true
-
-      - name: Check out trusted classification code
-        if: steps.opt-out.outputs.opted_out != 'true' && env.IS_DEPENDABOT == 'true'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Verify commit provenance
-        id: provenance
-        if: steps.opt-out.outputs.opted_out != 'true' && env.IS_DEPENDABOT == 'true'
-        env:
-          HEAD_SHA: ${{ env.SOURCE_HEAD }}
-          TRIAGE_MODE: authorship
-        run: |
-          result=$(node scripts/triage-eligibility.cjs)
-          state=$(jq -r .state <<< "$result")
-          echo "state=$state" >> "$GITHUB_OUTPUT"
-          echo "Commit provenance: $state" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Classify Dependabot update
-        id: dependabot-rule
-        if: steps.opt-out.outputs.opted_out != 'true' && env.IS_DEPENDABOT == 'true'
-        env:
-          UPDATE_TYPE: ${{ steps.dependabot.outputs.update-type }}
-          PROVENANCE: ${{ steps.provenance.outputs.state }}
-        shell: bash
-        run: |
-          view=$(gh pr view "$PR" --json isDraft,changedFiles,files,labels,headRefOid,baseRefName)
-          manifests_only=$(jq -r '
-            (.files | length) > 0 and (.files | length) == .changedFiles and
-            all(.files[].path;
-              test("(^|/)package\\.json$|(^|/)package-lock\\.json$|(^|/)npm-shrinkwrap\\.json$|^\\.github/workflows/[^/]+\\.ya?ml$")
-            )
-          ' <<< "$view")
-          github_actions_label=$(jq -r '
-            any(.labels[].name; . == "github_actions")
-          ' <<< "$view")
-          npm_manifest=$(jq -r '
-            any(.files[].path;
-              test("(^|/)package\\.json$|(^|/)package-lock\\.json$|(^|/)npm-shrinkwrap\\.json$")
-            )
-          ' <<< "$view")
-          is_draft=$(jq -r .isDraft <<< "$view")
-          head=$(jq -r .headRefOid <<< "$view")
-          base=$(jq -r .baseRefName <<< "$view")
-
-          candidate=false
-          if [ "$is_draft" = "false" ] &&
-             [ "$head" = "$SOURCE_HEAD" ] &&
-             [ "$base" = "$BASE_BRANCH" ] &&
-             [ "$PROVENANCE" = "eligible" ] &&
-             [ "$manifests_only" = "true" ]; then
-            case "$UPDATE_TYPE" in
-              version-update:semver-patch|version-update:semver-minor)
-                candidate=true
-                ;;
-              version-update:semver-major)
-                if [ "$github_actions_label" = "true" ] &&
-                   [ "$npm_manifest" != "true" ]; then
-                  candidate=true
-                fi
-                ;;
-            esac
-          fi
-
-          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
-          echo "Draft: $is_draft, update type: \`${UPDATE_TYPE:-unknown}\`, commit provenance: $PROVENANCE, files supported and complete: $manifests_only, candidate: $candidate" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Record classification evidence
-        if: steps.dependabot-rule.outputs.candidate == 'true'
-        run: printf '%s\n' 'Eligible Dependabot update' > "$RUNNER_TEMP/triage-eligible.txt"
-
-      - name: Publish classification evidence
-        if: steps.dependabot-rule.outputs.candidate == 'true'
-        uses: actions/upload-artifact@v6
-        with:
-          name: triage-eligible-${{ env.PR }}-${{ env.SOURCE_HEAD }}
-          path: ${{ runner.temp }}/triage-eligible.txt
-          if-no-files-found: error
-
-      - name: Label and start the merge workflow
-        if: steps.dependabot-rule.outputs.candidate == 'true'
-        run: |
-          view=$(gh pr view "$PR" --json state,isDraft,labels,headRefOid)
-          eligible=$(jq -r --arg head "$SOURCE_HEAD" '
-            .state == "OPEN" and .isDraft == false and .headRefOid == $head and
-            (any(.labels[].name; . == "no-auto-merge") | not)
-          ' <<< "$view")
-          if [ "$eligible" != "true" ]; then
-            echo "::notice::Candidate changed or opted out during classification."
+          echo "candidate=false" >> "$GITHUB_OUTPUT"
+          current=$(gh api "repos/$GH_REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha)
+          if [ "$current" != "$GITHUB_SHA" ]; then
+            echo "::notice::Default branch changed; retry classification."
             exit 0
           fi
-          gh pr edit "$PR" --add-label auto-merge
-          gh workflow run triage-retry.yml -f pr="$PR"
-          echo "Labelled #$PR \`auto-merge\` and started triage-retry.yml" >> "$GITHUB_STEP_SUMMARY"
+          provenance=$(TRIAGE_MODE=authorship node scripts/triage-eligibility.cjs)
+          metadata=$(node scripts/triage-classification.cjs)
+          if [ "$(jq -r .state <<< "$provenance")" != "eligible" ] ||
+             [ "$(jq -r .state <<< "$metadata")" != "eligible" ]; then
+            echo "Classification is waiting or ineligible. Review candidate provenance, metadata and label history, then retry \`Triage: label\`." >> "$GITHUB_STEP_SUMMARY"
+            echo "Provenance: $(jq -r .reason <<< "$provenance")" >> "$GITHUB_STEP_SUMMARY"
+            echo "Metadata: $(jq -r .reason <<< "$metadata")" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$(jq -r .decision <<< "$metadata")" = "already-labelled" ]; then
+            existing=$(TRIAGE_MODE=merge node scripts/triage-eligibility.cjs)
+            if [ "$(jq -r .state <<< "$existing")" = "eligible" ]; then
+              echo "Candidate already has current trusted evidence." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          jq -n --arg repository "$GH_REPO" --argjson pr "$PR" \
+            --arg head "$HEAD_SHA" --arg base "$GITHUB_SHA" \
+            --argjson metadata "$metadata" \
+            '{repository: $repository, pr: $pr, head: $head, base: $base, source: $metadata.source, updates: $metadata.metadata, removalId: $metadata.removalId}' \
+            > "$RUNNER_TEMP/triage-classification.json"
+          echo "candidate=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish classification evidence
+        if: steps.eligibility.outputs.candidate == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: triage-eligible-${{ env.PR }}-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/triage-classification.json
+          if-no-files-found: error
+
+      - name: Recheck and label the candidate
+        if: steps.eligibility.outputs.candidate == 'true'
+        run: |
+          current=$(gh api "repos/$GH_REPO/git/ref/heads/$BASE_BRANCH" --jq .object.sha)
+          provenance=$(TRIAGE_MODE=authorship node scripts/triage-eligibility.cjs)
+          result=$(node scripts/triage-classification.cjs)
+          if [ "$current" != "$GITHUB_SHA" ] ||
+             [ "$(jq -r .state <<< "$provenance")" != "eligible" ] ||
+             [ "$(jq -r .state <<< "$result")" != "eligible" ]; then
+            echo "::notice::Candidate, policy, or label history changed; not labelling."
+            exit 0
+          fi
+          added=false
+          if [ "$(jq -r .decision <<< "$result")" = "label" ]; then
+            gh pr edit "$PR" --add-label auto-merge
+            added=true
+          fi
+          result=$(node scripts/triage-classification.cjs)
+          if [ "$(jq -r .state <<< "$result")" != "eligible" ] ||
+             [ "$(jq -r .decision <<< "$result")" != "already-labelled" ]; then
+            if [ "$added" = "true" ]; then
+              gh pr edit "$PR" --remove-label auto-merge
+            fi
+            echo "::notice::Candidate changed while labelling; not starting triage."
+            exit 0
+          fi
+          gh workflow run triage-retry.yml --ref "$BASE_BRANCH" -f "pr=$PR"
+          echo "Classified #$PR and started guarded triage." >> "$GITHUB_STEP_SUMMARY"
