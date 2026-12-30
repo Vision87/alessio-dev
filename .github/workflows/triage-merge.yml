@@ -5,8 +5,6 @@ name: 'Triage: merge'
 # squash-merge only the exact commit that passed validation.
 
 on:
-  pull_request:
-    types: [labeled]
   workflow_dispatch:
     inputs:
       pr:
@@ -17,9 +15,10 @@ on:
         description: Rebase and run checks, skipping approval and merge
         type: boolean
         default: false
-  push:
-    branches: [main]
-
+      from_router:
+        description: Run was started by the retry router
+        type: boolean
+        default: false
 concurrency:
   group: triage-merge
   cancel-in-progress: false
@@ -28,6 +27,8 @@ permissions:
   contents: write
   pull-requests: write
   actions: write
+  checks: read
+  statuses: read
 
 env:
   BASE_BRANCH: ${{ github.event.repository.default_branch }}
@@ -35,7 +36,6 @@ env:
 jobs:
   rebase:
     name: Select and rebase
-    if: github.event_name != 'pull_request' || github.event.label.name == 'auto-merge'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -47,6 +47,8 @@ jobs:
       head: ${{ steps.rebase.outputs.head }}
       conflict: ${{ steps.rebase.outputs.conflict }}
       fallback: ${{ steps.rebase.outputs.fallback }}
+      eligibility: ${{ steps.eligibility.outputs.state }}
+      eligibility_reason: ${{ steps.eligibility.outputs.reason }}
     env:
       GH_REPO: ${{ github.repository }}
     steps:
@@ -54,10 +56,9 @@ jobs:
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_PR: ${{ github.event.pull_request.number }}
           INPUT_PR: ${{ inputs.pr }}
         run: |
-          pr="${EVENT_PR:-$INPUT_PR}"
+          pr="$INPUT_PR"
           if [ -z "$pr" ]; then
             pr=$(gh pr list --base "$BASE_BRANCH" --label auto-merge --state open \
               --search "sort:created-asc" --limit 1 --json number \
@@ -101,16 +102,40 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup Node.js
+      - name: Verify source eligibility
+        id: eligibility
         if: steps.select.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.select.outputs.pr }}
+          HEAD_SHA: ${{ steps.select.outputs.source_head }}
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "state=waiting" >> "$GITHUB_OUTPUT"
+            echo "reason=The default branch changed before triage started" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          result=$(node scripts/triage-eligibility.cjs)
+          state=$(jq -r .state <<< "$result")
+          reason=$(jq -r '.reason | gsub("[\r\n]"; " ")' <<< "$result")
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "Source eligibility: $state - $reason" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Node.js
+        if: steps.eligibility.outputs.state == 'eligible'
         uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
+      - name: Use npm 12
+        if: steps.eligibility.outputs.state == 'eligible'
+        run: npm install --global npm@12 --no-audit --no-fund
+
       - name: Rebase the pull request branch onto the default branch
         id: rebase
-        if: steps.select.outputs.pr != ''
+        if: steps.eligibility.outputs.state == 'eligible'
         env:
           GH_TOKEN: ${{ secrets.TRIAGE_TOKEN || github.token }}
           COMMENT_TOKEN: ${{ github.token }}
@@ -127,8 +152,17 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -c "http.${GITHUB_SERVER_URL}/.extraheader=$fetch_auth" \
             fetch origin "$HEAD_REF"
+          if [ "$(git rev-parse "origin/$HEAD_REF")" != "$SOURCE_HEAD" ]; then
+            echo "::notice::Candidate changed after eligibility verification."
+            exit 0
+          fi
           git switch -c "$HEAD_REF" "origin/$HEAD_REF"
-          echo "base=$(git rev-parse "origin/$BASE_BRANCH")" >> "$GITHUB_OUTPUT"
+          base=$(git rev-parse "origin/$BASE_BRANCH")
+          if [ "$base" != "$GITHUB_SHA" ]; then
+            echo "::notice::Default branch changed before rebase."
+            exit 0
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
 
           git rebase "origin/$BASE_BRANCH" || {
             git rebase --abort
@@ -180,66 +214,120 @@ jobs:
           else
             echo "Branch \`$HEAD_REF\` is already based on the current $BASE_BRANCH" >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          head=$(git rev-parse HEAD)
+          normalizations='[]'
+          while IFS= read -r commit; do
+            [ -n "$commit" ] || continue
+            parents=$(git rev-list --parents -n 1 "$commit")
+            files=$(git diff-tree --no-commit-id --name-only --no-renames -r "$commit")
+            if [ "$(wc -w <<< "$parents" | tr -d ' ')" = "2" ] &&
+               [ "$files" = "package-lock.json" ]; then
+              parent=$(git rev-parse "$commit^")
+              normalizations=$(jq -c --arg sha "$commit" --arg parent "$parent" \
+                '. + [{sha: $sha, parent: $parent}]' <<< "$normalizations")
+            fi
+          done < <(git rev-list --reverse "$base..$head")
+          jq -n --arg repository "$GH_REPO" --argjson pr "$PR" \
+            --arg source "$SOURCE_HEAD" --arg base "$base" --arg head "$head" \
+            --argjson normalizations "$normalizations" \
+            '{repository: $repository, pr: $pr, source: $source, base: $base, head: $head, normalizations: $normalizations}' \
+            > "$RUNNER_TEMP/triage-provenance.json"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - name: Publish normalization provenance
+        if: steps.rebase.outputs.head != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: triage-provenance-${{ steps.select.outputs.pr }}-${{ steps.rebase.outputs.head }}
+          path: ${{ runner.temp }}/triage-provenance.json
+          if-no-files-found: error
+          overwrite: true
 
   check:
     name: Lint, test and build
     needs: rebase
     if: needs.rebase.outputs.head != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
+      actions: write
+      checks: read
     outputs:
-      failed_step: ${{ steps.outcome.outputs.failed_step }}
+      state: ${{ steps.validation.outputs.state }}
+      failed_step: ${{ steps.validation.outputs.failed_step }}
+      reason: ${{ steps.validation.outputs.reason }}
     steps:
-      - name: Check out the rebased commit
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.rebase.outputs.head }}
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install dependencies
-        id: install
-        run: npm ci
-
-      - name: Lint
-        id: lint
-        run: npm run lint
-
-      - name: Test
-        id: test
-        run: npm test
-
-      - name: Build
-        id: build
-        run: npm run build
-
-      - name: Record which step failed
-        id: outcome
-        if: always()
+      - name: Run read-only candidate validation
+        id: validation
         env:
-          FAILED_STEP: ${{ steps.install.outcome == 'failure' && 'npm ci' || steps.lint.outcome == 'failure' && 'npm run lint' || steps.test.outcome == 'failure' && 'npm test' || steps.build.outcome == 'failure' && 'npm run build' || '' }}
-        run: echo "failed_step=$FAILED_STEP" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ needs.rebase.outputs.pr }}
+          HEAD_SHA: ${{ needs.rebase.outputs.head }}
+          BASE_SHA: ${{ needs.rebase.outputs.base }}
+        run: |
+          echo "state=waiting" >> "$GITHUB_OUTPUT"
+          echo "reason=Read-only candidate validation could not be completed; retry triage." >> "$GITHUB_OUTPUT"
+          if ! response=$(gh api --method POST \
+              "repos/$GH_REPO/actions/workflows/triage-validation.yml/dispatches" \
+              -f ref="$BASE_BRANCH" -F return_run_details=true \
+              -f "inputs[pr]=$PR" -f "inputs[head]=$HEAD_SHA" \
+              -f "inputs[base]=$BASE_SHA"); then
+            echo "::notice::Could not start read-only validation; retry later."
+            exit 0
+          fi
+          run_id=$(jq -r '.workflow_run_id // empty' <<< "$response")
+          if ! [[ "$run_id" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::notice::Validation dispatch did not return a run ID."
+            exit 0
+          fi
+          echo "Validation run: $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run_id" >> "$GITHUB_STEP_SUMMARY"
+          echo "reason=Read-only validation requires attention: $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run_id" >> "$GITHUB_OUTPUT"
+          gh run watch "$run_id" --repo "$GH_REPO" --exit-status || true
+          if ! run=$(gh api "repos/$GH_REPO/actions/runs/$run_id"); then
+            echo "::notice::Could not read the validation result; retry later."
+            exit 0
+          fi
+          expected_title="triage-validation/$PR/$HEAD_SHA/$BASE_SHA"
+          if [ "$(jq -r .status <<< "$run")" != "completed" ] ||
+             [ "$(jq -r .event <<< "$run")" != "workflow_dispatch" ] ||
+             [ "$(jq -r .head_sha <<< "$run")" != "$BASE_SHA" ] ||
+             [ "$(jq -r .display_title <<< "$run")" != "$expected_title" ]; then
+            echo "::notice::Validation run is incomplete or does not match the candidate."
+            exit 0
+          fi
+          conclusion=$(jq -r .conclusion <<< "$run")
+          if [ "$conclusion" = "success" ]; then
+            echo "state=success" >> "$GITHUB_OUTPUT"
+          elif [ "$conclusion" = "failure" ] || [ "$conclusion" = "timed_out" ]; then
+            echo "failed_step=read-only candidate validation ($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run_id)" >> "$GITHUB_OUTPUT"
+            exit 1
+          else
+            echo "::notice::Validation run concluded $conclusion; retry later."
+          fi
 
   merge:
     name: Re-check and merge
     needs: [rebase, check]
     if: needs.rebase.outputs.head != '' &&
       needs.check.result == 'success' &&
+      needs.check.outputs.state == 'success' &&
       inputs.dry_run != true
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      failed_step: ${{ steps.required-checks.outputs.failed_step || steps.squash.outputs.failed_step }}
     env:
       GH_REPO: ${{ github.repository }}
       PR: ${{ needs.rebase.outputs.pr }}
     steps:
+      - name: Check out trusted triage code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.rebase.outputs.base }}
+          persist-credentials: false
+
       - name: Re-check the pull request and the default branch
         id: recheck
         env:
@@ -249,15 +337,19 @@ jobs:
         run: |
           echo "merge=false" >> "$GITHUB_OUTPUT"
           echo "retry=false" >> "$GITHUB_OUTPUT"
-          view=$(gh pr view "$PR" --json state,labels,headRefOid)
+          view=$(gh pr view "$PR" --json state,isDraft,labels,headRefOid,baseRefName,author)
           state=$(jq -r .state <<< "$view")
+          draft=$(jq -r .isDraft <<< "$view")
           labelled=$(jq -r 'any(.labels[].name; . == "auto-merge")' <<< "$view")
           opted_out=$(jq -r 'any(.labels[].name; . == "no-auto-merge")' <<< "$view")
           head_now=$(jq -r .headRefOid <<< "$view")
+          base_ref=$(jq -r .baseRefName <<< "$view")
+          author=$(jq -r .author.login <<< "$view")
 
-          if [ "$state" != "OPEN" ] || [ "$labelled" != "true" ] ||
-             [ "$opted_out" = "true" ]; then
-            echo "::notice::Pull request #$PR is no longer open and labelled auto-merge. Not merging."
+          if [ "$state" != "OPEN" ] || [ "$draft" != "false" ] ||
+             [ "$labelled" != "true" ] || [ "$opted_out" = "true" ] ||
+             [ "$base_ref" != "$BASE_BRANCH" ] || [ "$author" != "dependabot[bot]" ]; then
+            echo "::notice::Pull request #$PR is no longer eligible. Not merging."
             echo "retry=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -273,10 +365,37 @@ jobs:
             echo "retry=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          eligibility=$(node scripts/triage-eligibility.cjs)
+          eligible_state=$(jq -r .state <<< "$eligibility")
+          if [ "$eligible_state" != "eligible" ]; then
+            echo "state=$eligible_state" >> "$GITHUB_OUTPUT"
+            echo "reason=$(jq -r '.reason | gsub("[\r\n]"; " ")' <<< "$eligibility")" >> "$GITHUB_OUTPUT"
+            echo "::notice::Candidate eligibility could not be re-established."
+            exit 0
+          fi
           echo "merge=true" >> "$GITHUB_OUTPUT"
 
-      - name: Approve the pull request
+      - name: Inspect required checks
+        id: required-checks
         if: steps.recheck.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.rebase.outputs.head }}
+          BASE_SHA: ${{ needs.rebase.outputs.base }}
+        run: |
+          result=$(node scripts/triage-required-checks.cjs)
+          state=$(jq -r .state <<< "$result")
+          reason=$(jq -r '.reason | gsub("[\r\n]"; " ")' <<< "$result")
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "Required checks: $state - $reason" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$state" = "failure" ]; then
+            echo "failed_step=required checks: $reason" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Approve the pull request
+        if: steps.required-checks.outputs.state == 'success'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -285,20 +404,124 @@ jobs:
             --body "Approved by triage merge: rebase, lint, test and build passed."
 
       - name: Squash-merge the pull request
-        if: steps.recheck.outputs.merge == 'true'
+        id: squash
+        if: steps.required-checks.outputs.state == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ needs.rebase.outputs.head }}
+          BASE_SHA: ${{ needs.rebase.outputs.base }}
         run: |
-          gh pr merge "$PR" --squash --delete-branch \
-            --match-head-commit "$HEAD_SHA" --repo "$GH_REPO"
+          view=$(gh pr view "$PR" --json state,isDraft,labels,headRefOid,baseRefName,author)
+          eligible=$(jq -r --arg head "$HEAD_SHA" --arg base "$BASE_BRANCH" '
+            .state == "OPEN" and .isDraft == false and .headRefOid == $head and
+            .baseRefName == $base and .author.login == "dependabot[bot]" and
+            any(.labels[].name; . == "auto-merge") and
+            (any(.labels[].name; . == "no-auto-merge") | not)
+          ' <<< "$view")
+          if [ "$eligible" != "true" ]; then
+            echo "::notice::Candidate changed before merge. Not merging."
+            exit 0
+          fi
+          eligibility=$(node scripts/triage-eligibility.cjs)
+          eligible_state=$(jq -r .state <<< "$eligibility")
+          if [ "$eligible_state" != "eligible" ]; then
+            if [ "$eligible_state" = "waiting" ]; then
+              echo "state=waiting" >> "$GITHUB_OUTPUT"
+              echo "reason=$(jq -r '.reason | gsub("[\r\n]"; " ")' <<< "$eligibility")" >> "$GITHUB_OUTPUT"
+            fi
+            echo "::notice::Candidate eligibility changed before merge."
+            exit 0
+          fi
+          result=$(node scripts/triage-required-checks.cjs)
+          state=$(jq -r .state <<< "$result")
+          reason=$(jq -r '.reason | gsub("[\r\n]"; " ")' <<< "$result")
+          if [ "$state" = "failure" ]; then
+            echo "failed_step=required checks: $reason" >> "$GITHUB_OUTPUT"
+            exit 1
+          elif [ "$state" != "success" ]; then
+            echo "state=waiting" >> "$GITHUB_OUTPUT"
+            echo "reason=$reason" >> "$GITHUB_OUTPUT"
+            echo "::notice::Required checks are waiting: $reason"
+            exit 0
+          fi
+          if gh pr merge "$PR" --squash --delete-branch \
+              --match-head-commit "$HEAD_SHA" --repo "$GH_REPO"; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          result=$(node scripts/triage-required-checks.cjs)
+          state=$(jq -r .state <<< "$result")
+          reason=$(jq -r '.reason | gsub("[\r\n]"; " ")' <<< "$result")
+          if [ "$state" = "waiting" ]; then
+            echo "state=waiting" >> "$GITHUB_OUTPUT"
+            echo "reason=$reason" >> "$GITHUB_OUTPUT"
+            echo "::notice::Merge policy changed; waiting for current checks."
+            exit 0
+          fi
+          if [ "$state" = "failure" ]; then
+            echo "failed_step=required checks: $reason" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "failed_step=the squash merge" >> "$GITHUB_OUTPUT"
+          exit 1
 
-      - name: Start the next triage run
-        if: steps.recheck.outputs.merge == 'true' ||
-          steps.recheck.outputs.retry == 'true'
+      - name: Report waiting checks
+        if: steps.recheck.outputs.state == 'waiting' ||
+          steps.required-checks.outputs.state == 'waiting' ||
+          steps.squash.outputs.state == 'waiting'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run triage-merge.yml --repo "$GH_REPO" --ref "$BASE_BRANCH"
+          HEAD_SHA: ${{ needs.rebase.outputs.head }}
+          WAIT_REASON: ${{ steps.squash.outputs.reason || steps.required-checks.outputs.reason || steps.recheck.outputs.reason }}
+        run: |
+          fingerprint=$(printf '%s' "$WAIT_REASON" | sha256sum | cut -d' ' -f1)
+          marker="<!-- triage-merge:waiting:$HEAD_SHA:$fingerprint -->"
+          comments=$(gh api --paginate "repos/$GH_REPO/issues/$PR/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+          if ! grep -Fq -- "$marker" <<< "$comments"; then
+            gh pr comment "$PR" --body "$(printf '%s\n\n%s\n\n%s\n\n%s' \
+              '**Triage: merge** is waiting for required checks; `auto-merge` remains in place.' \
+              "$WAIT_REASON" \
+              "Review the PR checks at $GITHUB_SERVER_URL/$GH_REPO/pull/$PR/checks and approve or rerun any blocked workflow when appropriate." \
+              "$marker")"
+          fi
+
+      - name: Start the next triage run
+        if: inputs.from_router != true && (steps.squash.outputs.merged == 'true' ||
+          steps.recheck.outputs.retry == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run triage-retry.yml --repo "$GH_REPO" --ref "$BASE_BRANCH" -f "skip=$PR"
+
+  waiting:
+    name: Report waiting candidate
+    needs: [rebase, check]
+    if: always() && needs.rebase.outputs.pr != '' &&
+      (needs.rebase.outputs.eligibility == 'waiting' ||
+       (needs.check.result == 'success' && needs.check.outputs.state == 'waiting'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ needs.rebase.outputs.pr }}
+      HEAD_SHA: ${{ needs.rebase.outputs.head || needs.rebase.outputs.source_head }}
+      WAIT_REASON: ${{ needs.rebase.outputs.eligibility == 'waiting' && needs.rebase.outputs.eligibility_reason || needs.check.outputs.reason }}
+    steps:
+      - name: Report waiting without removing the label
+        run: |
+          fingerprint=$(printf '%s' "$WAIT_REASON" | sha256sum | cut -d' ' -f1)
+          marker="<!-- triage-merge:waiting:$HEAD_SHA:$fingerprint -->"
+          comments=$(gh api --paginate "repos/$GH_REPO/issues/$PR/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+          if ! grep -Fq -- "$marker" <<< "$comments"; then
+            gh pr comment "$PR" --body "$(printf '%s\n\n%s\n\n%s\n\n%s' \
+              '**Triage: merge** is waiting; `auto-merge` remains in place.' \
+              "$WAIT_REASON" \
+              "Review $GITHUB_SERVER_URL/$GH_REPO/pull/$PR/checks and the triage workflow runs. If classification evidence is unavailable, request a fresh Dependabot update." \
+              "$marker")"
+          fi
 
   report:
     name: Remove label and report failure
@@ -312,7 +535,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       PR: ${{ needs.rebase.outputs.pr }}
-      FAILED_STEP: ${{ needs.rebase.outputs.conflict == 'true' && format('the rebase onto {0}', github.event.repository.default_branch) || needs.rebase.result == 'failure' && 'a setup step of the rebase' || needs.check.result == 'failure' && (needs.check.outputs.failed_step || 'a setup step of the checks') || needs.merge.result == 'failure' && 'the squash merge' || 'a setup step' }}
+      FAILED_STEP: ${{ needs.rebase.outputs.conflict == 'true' && format('the rebase onto {0}', github.event.repository.default_branch) || needs.rebase.result == 'failure' && 'a setup step of the rebase' || needs.check.result == 'failure' && (needs.check.outputs.failed_step || 'a setup step of the checks') || needs.merge.result == 'failure' && (needs.merge.outputs.failed_step || 'the squash merge') || 'a setup step' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Remove the label and comment
@@ -323,6 +546,7 @@ jobs:
           echo "::error::Triage failed at ${FAILED_STEP} for #$PR."
 
       - name: Start the next triage run
+        if: inputs.from_router != true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run triage-merge.yml --repo "$GH_REPO" --ref "$BASE_BRANCH"
+        run: gh workflow run triage-retry.yml --repo "$GH_REPO" --ref "$BASE_BRANCH" -f "skip=$PR"
