@@ -1,0 +1,106 @@
+name: 'Triage: retry'
+
+on:
+  pull_request_target:
+    types: [labeled]
+  workflow_run:
+    workflows: ['CI', 'Preview E2E', 'Triage: label']
+    types: [completed]
+  check_run:
+    types: [completed, rerequested, requested_action]
+  status:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Target pull request
+        type: string
+        required: false
+      skip:
+        description: Pull request to skip on this pass
+        type: string
+        required: false
+
+concurrency:
+  group: triage-retry
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  retry:
+    name: Revisit waiting candidates
+    if: github.event_name != 'pull_request_target' || github.event.label.name == 'auto-merge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      EVENT: ${{ github.event_name }}
+      INPUT_PR: ${{ inputs.pr }}
+      INPUT_SKIP: ${{ inputs.skip }}
+    steps:
+      - name: Check out trusted retry code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          persist-credentials: false
+
+      - name: Select and revisit candidates
+        run: |
+          target="$INPUT_PR"
+          sha=""
+          if [ "$EVENT" = "pull_request_target" ]; then
+            target=$(jq -r '.pull_request.number' "$GITHUB_EVENT_PATH")
+          elif [ "$EVENT" = "status" ]; then
+            sha=$(jq -r '.sha // empty' "$GITHUB_EVENT_PATH")
+          elif [ "$EVENT" = "check_run" ]; then
+            sha=$(jq -r '.check_run.head_sha // empty' "$GITHUB_EVENT_PATH")
+          elif [ "$EVENT" = "workflow_run" ]; then
+            name=$(jq -r '.workflow_run.name // empty' "$GITHUB_EVENT_PATH")
+            if [ "$name" = "Triage: label" ]; then
+              title=$(jq -r '.workflow_run.display_title // empty' "$GITHUB_EVENT_PATH")
+              if [[ "$title" =~ ^triage-classification/([0-9]+)/[0-9a-f]{40}/[0-9a-f]{40}$ ]]; then
+                target="${BASH_REMATCH[1]}"
+              else
+                exit 0
+              fi
+            else
+              sha=$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")
+            fi
+          fi
+          if [ -n "$target" ] && ! [[ "$target" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid pull request number."
+            exit 1
+          fi
+          if [ -n "$INPUT_SKIP" ] && ! [[ "$INPUT_SKIP" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid skipped pull request number."
+            exit 1
+          fi
+          if [ -n "$sha" ] && ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            exit 0
+          fi
+
+          pages=$(gh api --method GET "repos/$GH_REPO/pulls" \
+            -f state=open -f "base=$BASE_BRANCH" -F per_page=100 --paginate --slurp)
+          selected=$(TARGET="$target" SHA="$sha" node scripts/triage-retry.cjs <<< "$pages")
+          while IFS= read -r pr; do
+            [ -n "$pr" ] || continue
+            response=$(gh api --method POST "repos/$GH_REPO/actions/workflows/triage-merge.yml/dispatches" \
+              -f "ref=$BASE_BRANCH" -F return_run_details=true \
+              -f "inputs[pr]=$pr" -f 'inputs[from_router]=true')
+            run_id=$(jq -r '.workflow_run_id // empty' <<< "$response")
+            if ! [[ "$run_id" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Triage dispatch did not return a run ID."
+              exit 1
+            fi
+            echo "Revisiting #$pr: $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run_id" >> "$GITHUB_STEP_SUMMARY"
+            gh run watch "$run_id" --repo "$GH_REPO" --exit-status || true
+          done <<< "$selected"
