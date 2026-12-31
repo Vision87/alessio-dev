@@ -1,8 +1,6 @@
 name: 'Triage: retry'
 
 on:
-  pull_request_target:
-    types: [labeled]
   workflow_run:
     workflows: ['CI', 'Preview E2E', 'Triage: label']
     types: [completed]
@@ -36,7 +34,6 @@ permissions:
 jobs:
   retry:
     name: Revisit waiting candidates
-    if: github.event_name != 'pull_request_target' || github.event.label.name == 'auto-merge'
     runs-on: ubuntu-latest
     timeout-minutes: 100
     env:
@@ -57,22 +54,13 @@ jobs:
         run: |
           target="$INPUT_PR"
           sha=""
-          if [ "$EVENT" = "pull_request_target" ]; then
-            target=$(jq -r '.pull_request.number' "$GITHUB_EVENT_PATH")
-          elif [ "$EVENT" = "status" ]; then
+          if [ "$EVENT" = "status" ]; then
             sha=$(jq -r '.sha // empty' "$GITHUB_EVENT_PATH")
           elif [ "$EVENT" = "check_run" ]; then
             sha=$(jq -r '.check_run.head_sha // empty' "$GITHUB_EVENT_PATH")
           elif [ "$EVENT" = "workflow_run" ]; then
             name=$(jq -r '.workflow_run.name // empty' "$GITHUB_EVENT_PATH")
-            if [ "$name" = "Triage: label" ]; then
-              title=$(jq -r '.workflow_run.display_title // empty' "$GITHUB_EVENT_PATH")
-              if [[ "$title" =~ ^triage-classification/([0-9]+)/[0-9a-f]{40}/[0-9a-f]{40}$ ]]; then
-                target="${BASH_REMATCH[1]}"
-              else
-                exit 0
-              fi
-            else
+            if [ "$name" != "Triage: label" ]; then
               sha=$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")
             fi
           fi

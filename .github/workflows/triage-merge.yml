@@ -49,6 +49,7 @@ jobs:
       fallback: ${{ steps.rebase.outputs.fallback }}
       eligibility: ${{ steps.eligibility.outputs.state }}
       eligibility_reason: ${{ steps.eligibility.outputs.reason }}
+      removal_id: ${{ steps.eligibility.outputs.removal_id }}
     env:
       GH_REPO: ${{ github.repository }}
     steps:
@@ -120,6 +121,7 @@ jobs:
           reason=$(jq -r '.reason | gsub("[\r\n]"; " ")' <<< "$result")
           echo "state=$state" >> "$GITHUB_OUTPUT"
           echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "removal_id=$(jq -r '.removalId // empty' <<< "$result")" >> "$GITHUB_OUTPUT"
           echo "Source eligibility: $state - $reason" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Setup Node.js
@@ -144,6 +146,7 @@ jobs:
           HEAD_REF: ${{ steps.select.outputs.head_ref }}
           IS_DEPENDABOT: ${{ steps.select.outputs.is_dependabot }}
           SOURCE_HEAD: ${{ steps.select.outputs.source_head }}
+          REMOVAL_ID: ${{ steps.eligibility.outputs.removal_id }}
         run: |
           echo "fallback=false" >> "$GITHUB_OUTPUT"
           fetch_auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$COMMENT_TOKEN" | base64 -w0)"
@@ -229,8 +232,9 @@ jobs:
           done < <(git rev-list --reverse "$base..$head")
           jq -n --arg repository "$GH_REPO" --argjson pr "$PR" \
             --arg source "$SOURCE_HEAD" --arg base "$base" --arg head "$head" \
+            --arg removal_id "$REMOVAL_ID" \
             --argjson normalizations "$normalizations" \
-            '{repository: $repository, pr: $pr, source: $source, base: $base, head: $head, normalizations: $normalizations}' \
+            '{repository: $repository, pr: $pr, source: $source, base: $base, head: $head, normalizations: $normalizations, removalId: (if $removal_id == "" then null else ($removal_id | tonumber) end)}' \
             > "$RUNNER_TEMP/triage-provenance.json"
           echo "head=$head" >> "$GITHUB_OUTPUT"
 
@@ -535,6 +539,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       PR: ${{ needs.rebase.outputs.pr }}
+      HEAD_SHA: ${{ needs.rebase.outputs.head || needs.rebase.outputs.source_head }}
       FAILED_STEP: ${{ needs.rebase.outputs.conflict == 'true' && format('the rebase onto {0}', github.event.repository.default_branch) || needs.rebase.result == 'failure' && 'a setup step of the rebase' || needs.check.result == 'failure' && (needs.check.outputs.failed_step || 'a setup step of the checks') || needs.merge.result == 'failure' && (needs.merge.outputs.failed_step || 'the squash merge') || 'a setup step' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -542,8 +547,35 @@ jobs:
         run: |
           gh pr edit "$PR" --remove-label auto-merge
           gh pr comment "$PR" \
-            --body "**Triage: merge** failed at ${FAILED_STEP} and removed the \`auto-merge\` label. See the run: ${RUN_URL}. Fix the branch and re-add the label to try again."
+            --body "**Triage: merge** failed at ${FAILED_STEP} and removed the \`auto-merge\` label. See the run: ${RUN_URL}. Review the failure before retrying."
           echo "::error::Triage failed at ${FAILED_STEP} for #$PR."
+
+      - name: Record failed-head evidence
+        id: failure
+        continue-on-error: true
+        run: |
+          events=$(gh api "repos/$GH_REPO/issues/$PR/events?per_page=100" --paginate --slurp)
+          removal=$(jq -c '[.[][] | select(.event == "unlabeled" and .label.name == "auto-merge")] | sort_by(.id) | last // empty' <<< "$events")
+          removal_id=$(jq -r '.id // empty' <<< "$removal")
+          actor=$(jq -r '.actor.login // empty' <<< "$removal")
+          if [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             [[ "$removal_id" =~ ^[1-9][0-9]*$ ]] &&
+             [ "$actor" = "github-actions[bot]" ]; then
+            jq -n --arg repository "$GH_REPO" --argjson pr "$PR" \
+              --arg head "$HEAD_SHA" --arg base "$GITHUB_SHA" \
+              --argjson run "$GITHUB_RUN_ID" --argjson removalId "$removal_id" \
+              '{repository: $repository, pr: $pr, head: $head, base: $base, run: $run, removalId: $removalId}' \
+              > "$RUNNER_TEMP/triage-failure.json"
+            echo "proof=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish failed-head evidence
+        if: steps.failure.outputs.proof == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: triage-failure-${{ env.PR }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/triage-failure.json
+          if-no-files-found: error
 
       - name: Start the next triage run
         if: inputs.from_router != true
